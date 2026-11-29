@@ -35,6 +35,15 @@ else
 fi
 mv -f "$bin.new" "$bin"
 
+# Louis's configuration (config/tatami.conf) goes in place on a machine that has none; one
+# that is already there is never overwritten.
+conf="$HOME/.config/tatami/tatami.conf"
+if [ ! -f "$conf" ]; then
+    mkdir -p "$(dirname "$conf")"
+    cp config/tatami.conf "$conf"
+    echo "copied config/tatami.conf to $conf"
+fi
+
 # A plist that already starts this binary is left as it is: something else, such as a
 # Nix configuration, may own it, and would only put its own back.
 if [ -f "$plist" ] && grep -q "<string>$bin</string>" "$plist"; then
