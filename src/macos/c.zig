@@ -181,6 +181,8 @@ pub extern "c" fn CGDisplayRegisterReconfigurationCallback(
     info: ?*anyopaque,
 ) i32;
 pub extern "c" fn CGEventSourceButtonState(state: i32, button: u32) bool;
+pub extern "c" fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) f64;
+pub const event_left_mouse_up: u32 = 2;
 pub extern "c" fn CGEventSourceKeyState(state: i32, key: u16) bool;
 pub extern "c" fn CGEventSourceFlagsState(state: i32) u64;
 pub const flag_shift: u64 = 0x20000;

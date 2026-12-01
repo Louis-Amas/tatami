@@ -395,3 +395,44 @@ test "native Spaces: a Space that moves to another display brings its layout alo
     try expect_frame(Rect.init(864, 38, 864, 1079), c);
     try expect_frame(Rect.init(1728, 38, 2560, 1402), b);
 }
+
+fn boot_native_two() *sim.Simulator {
+    const os = boot_native();
+    os.monitors_set(1);
+    const shown = [_]engine_module.SpaceShown{
+        .{ .display = engine.monitors[0].display, .space = 11 },
+        .{ .display = engine.monitors[1].display, .space = 33 },
+    };
+    os.inject(.{ .spaces_shown = &shown });
+    os.settle();
+    return os;
+}
+
+test "native Spaces: a window dragged to the other display stays there" {
+    const os = boot_native_two();
+    const app = os.app_launch("Ghostty", "com.mitchellh.ghostty");
+    const a = open(os, app);
+    const b = open(os, app);
+    try expect_frame(Rect.init(864, 38, 864, 1079), b);
+    // Dropped on the empty second display: macOS reports the frame, then the Space.
+    os.window_drag(b, Rect.init(2000, 200, 864, 1079));
+    os.settle();
+    space_of(os, b, 33);
+    try expect_frame(screen, a);
+    try expect_frame(Rect.init(1728, 38, 2560, 1402), b);
+    try testing.expectEqual(engine.monitors[1].workspace, engine.window_find(b).?.workspace);
+}
+
+test "native Spaces: a window dragged to the other display stays there, Space first" {
+    const os = boot_native_two();
+    const app = os.app_launch("Ghostty", "com.mitchellh.ghostty");
+    const a = open(os, app);
+    const b = open(os, app);
+    // macOS puts it on the Space of the other display before its frame is read.
+    space_of(os, b, 33);
+    os.window_drag(b, Rect.init(2000, 200, 864, 1079));
+    os.settle();
+    try expect_frame(screen, a);
+    try expect_frame(Rect.init(1728, 38, 2560, 1402), b);
+    try testing.expectEqual(engine.monitors[1].workspace, engine.window_find(b).?.workspace);
+}

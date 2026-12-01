@@ -91,6 +91,8 @@ pub const Snapshot = struct {
     /// Every desktop Space, numbered as Mission Control numbers them: display after
     /// display, in order. Fullscreen Spaces are not among them.
     desktops: [desktops_max]u64 = undefined,
+    /// The display each desktop belongs to.
+    desktops_display: [desktops_max]u32 = undefined,
     desktops_count: u32 = 0,
 
     pub fn shown_slice(snapshot: *const Snapshot) []const engine_module.SpaceShown {
@@ -117,7 +119,9 @@ pub const Snapshot = struct {
         for (a.shown_slice(), b.shown_slice()) |x, y| {
             if (x.display != y.display or x.space != y.space) return false;
         }
-        return std.mem.eql(u64, a.desktops[0..a.desktops_count], b.desktops[0..b.desktops_count]);
+        const n = a.desktops_count;
+        if (!std.mem.eql(u32, a.desktops_display[0..n], b.desktops_display[0..n])) return false;
+        return std.mem.eql(u64, a.desktops[0..n], b.desktops[0..n]);
     }
 };
 
@@ -168,6 +172,7 @@ pub fn read(snapshot: *Snapshot, identity: *const fn (c.CGDirectDisplayID) u32) 
         const identifier = dictionary_value(display, "Display Identifier");
         if (identifier == null) continue;
         const spaces = dictionary_value(display, "Spaces");
+        const owner = display_of(identifier, identity);
         if (spaces != null) {
             const spaces_count: usize = @intCast(c.CFArrayGetCount(spaces));
             for (0..spaces_count) |at| {
@@ -178,6 +183,7 @@ pub fn read(snapshot: *Snapshot, identity: *const fn (c.CGDirectDisplayID) u32) 
                     dictionary_number(space, "ManagedSpaceID") orelse continue;
                 if (snapshot.desktops_count == desktops_max) continue;
                 snapshot.desktops[snapshot.desktops_count] = @bitCast(id);
+                snapshot.desktops_display[snapshot.desktops_count] = owner;
                 snapshot.desktops_count += 1;
             }
         }
@@ -186,7 +192,7 @@ pub fn read(snapshot: *Snapshot, identity: *const fn (c.CGDirectDisplayID) u32) 
         const id = dictionary_number(current, "id64") orelse
             dictionary_number(current, "ManagedSpaceID") orelse continue;
         snapshot.shown[snapshot.shown_count] = .{
-            .display = display_of(identifier, identity),
+            .display = owner,
             .space = @bitCast(id),
         };
         snapshot.shown_count += 1;
@@ -288,17 +294,26 @@ const mouse_dragged: u32 = 6;
 
 /// A window on its way to another desktop: held by the title bar until the switch is done.
 pub const Carry = struct {
-    stage: enum { idle, holding, switched } = .idle,
+    stage: enum { idle, waiting, holding, switched } = .idle,
     at_ms: u64 = 0,
+    /// While waiting: when to stop waiting for the modifiers to come up and go on anyway.
+    give_up_ms: u64 = 0,
     point: c.CGPoint = .{ .x = 0, .y = 0 },
     /// Where the pointer was, to put it back.
     pointer: c.CGPoint = .{ .x = 0, .y = 0 },
     shortcut: Shortcut = .{ .key = 0, .flags = 0 },
+    /// The desktop it is carried to.
+    number: u32 = 0,
+    /// When that desktop was first seen in view, 0 before.
+    arrived_ms: u64 = 0,
 };
+
+/// Whether some display shows desktop N.
+pub const Shows = *const fn (number: u32) bool;
 
 /// Grabs the window by its title bar, beside the minimize button as Amethyst does, and
 /// gets ready to switch to desktop N. The rest happens in carry_step.
-pub fn carry_begin(carry: *Carry, element: Ref, number: u32, now_ms: u64) bool {
+pub fn carry_begin(carry: *Carry, element: Ref, number: u32, now_ms: u64, shows: Shows) bool {
     if (carry.stage != .idle) return false;
     const shortcut = desktop_shortcut(number) orelse return false;
     const frame = ax.frame_get(element) catch return false;
@@ -307,37 +322,77 @@ pub fn carry_begin(carry: *Carry, element: Ref, number: u32, now_ms: u64) bool {
     if (ax.copy(element, ax.names.minimize_button)) |button| {
         defer c.CFRelease(button);
         if (ax.frame_get(button)) |rect| {
-            x = @floatFromInt(rect.x + @divTrunc(rect.w, 2));
+            // In the gap between the close and minimize buttons: the button itself
+            // would be pressed, minimizing the window instead of holding it.
+            x = @floatFromInt(rect.x - 3);
             y = @floatFromInt(frame.y + @divTrunc(rect.y - frame.y + rect.h, 2));
         } else |_| {}
     } else |_| {}
     const here = c.CGEventCreate(null);
     defer c.CFRelease(here);
     carry.* = .{
-        .stage = .holding,
-        .at_ms = now_ms + 50,
+        .stage = .waiting,
+        .at_ms = now_ms,
+        .give_up_ms = now_ms + modifiers_wait_ms,
         .point = .{ .x = x, .y = y },
         .pointer = c.CGEventGetLocation(here),
         .shortcut = shortcut,
+        .number = number,
     };
-    post_mouse(mouse_moved, carry.point);
-    post_mouse(mouse_down, carry.point);
-    post_mouse(mouse_dragged, carry.point);
+    carry_step(carry, now_ms, shows);
     return true;
+}
+
+/// How long a carry waits for the keys of the binding that started it to come up.
+const modifiers_wait_ms: u64 = 1500;
+/// How long a carry holds on for the desktop to slide into view before letting go anyway.
+const slide_wait_ms: u64 = 1500;
+/// How long it holds on once the desktop shows. Let go while the slide is still going,
+/// the window falls back to the desktop it came from and macOS slides back with it.
+const slide_margin_ms: u64 = 60;
+const modifiers_poll_ms: u64 = 20;
+
+/// Whether ctrl is down: a click with ctrl held is a right click, which opens a menu
+/// instead of holding the window. cmd, option and shift held do no harm, and waiting for
+/// them to come up made every throw as slow as the hand letting go.
+fn modifiers_down() bool {
+    const mask = c.flag_control;
+    return c.CGEventSourceFlagsState(1) & mask != 0;
 }
 
 /// Goes on with a carry whose time has come: presses the shortcut, then, once the Space
 /// has slid over, lets go and puts the pointer back.
-pub fn carry_step(carry: *Carry, now_ms: u64) void {
+pub fn carry_step(carry: *Carry, now_ms: u64, shows: Shows) void {
     if (carry.stage == .idle or carry.at_ms > now_ms) return;
     switch (carry.stage) {
         .idle => {},
+        .waiting => {
+            if (modifiers_down() and now_ms < carry.give_up_ms) {
+                carry.at_ms = now_ms + modifiers_poll_ms;
+                return;
+            }
+            post_mouse(mouse_moved, carry.point);
+            post_mouse(mouse_down, carry.point);
+            post_mouse(mouse_dragged, carry.point);
+            carry.stage = .holding;
+            carry.at_ms = now_ms + 20;
+        },
         .holding => {
             post_key(carry.shortcut);
             carry.stage = .switched;
-            carry.at_ms = now_ms + 400;
+            carry.at_ms = now_ms + modifiers_poll_ms;
+            carry.give_up_ms = now_ms + slide_wait_ms;
         },
         .switched => {
+            if (carry.arrived_ms == 0 and now_ms < carry.give_up_ms) {
+                if (shows(carry.number)) {
+                    carry.arrived_ms = now_ms;
+                    carry.at_ms = now_ms + slide_margin_ms;
+                } else {
+                    carry.at_ms = now_ms + modifiers_poll_ms;
+                }
+                return;
+            }
             post_mouse(mouse_up, carry.point);
             _ = c.CGWarpMouseCursorPosition(carry.pointer);
             carry.* = .{};

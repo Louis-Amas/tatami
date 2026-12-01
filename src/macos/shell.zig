@@ -25,6 +25,10 @@ const Effect = engine_module.Effect;
 const followups_max: u32 = 2048;
 const app_retries_max: u8 = 6;
 const drag_poll_ms: u64 = 30;
+/// A window dropped on another display is moved there by macOS after the button is up,
+/// into the Space that display shows. A move this soon after the release, with the
+/// pointer on the window and its size unchanged, is still the user's drop.
+const drop_late_s: f64 = 0.5;
 const monitors_debounce_ms: u64 = 250;
 const repeat_delay_ms: u64 = 300;
 const repeat_interval_ms: u64 = 50;
@@ -382,7 +386,7 @@ fn perform(effect: Effect) void {
             const window = window_find(send.id) orelse return;
             const number = desktop_target(send.target) orelse return;
             if (number == spaces_seen.desktop_number(window.space)) return;
-            if (!spaces.carry_begin(&carry, window.element, number, c.now_ms())) {
+            if (!spaces.carry_begin(&carry, window.element, number, c.now_ms(), desktop_shows)) {
                 log("spaces: cannot carry {d} to desktop {d}", .{ send.id, number });
             }
         },
@@ -709,7 +713,20 @@ fn frame_notify(id: u32) void {
         timer_rearm();
         return;
     }
-    frame_report(window, false);
+    frame_report(window, dropped_late(window));
+}
+
+/// Whether the move is the end of a drag that macOS announces only after the button is
+/// up: a drop on another display. A resize is never one, so a click that makes an
+/// application change its size is not taken for the user resizing a tile.
+fn dropped_late(window: *const ShellWindow) bool {
+    if (c.CGEventSourceButtonState(0, 0)) return false;
+    const since = c.CGEventSourceSecondsSinceLastEventType(0, c.event_left_mouse_up);
+    if (since > drop_late_s) return false;
+    const known = engine.window_find(window.id) orelse return false;
+    const frame = ax.frame_get(window.element) catch return false;
+    if (!frame.same_size(known.actual)) return false;
+    return pointer_at(window);
 }
 
 /// Whether the pointer is on the window, or near enough to hold it by an edge. A button
@@ -1199,24 +1216,28 @@ pub fn display_identity_alone(id: c.CGDirectDisplayID) u32 {
     return display_identity(id, &.{});
 }
 
-/// Looks at which Space every display shows. When that changed, the engine is told, the
-/// windows of the Space that came into view are found (macOS lists only the windows of
-/// the Spaces that show), and every window's Space is read again.
+/// Looks at which Space every display shows, and which Space every window is on. When
+/// the shown Spaces changed, the engine is told, the windows of the Space that came into
+/// view are found (macOS lists only the windows of the Spaces that show), and every
+/// window's Space is sent again. Otherwise only a window that went to another Space while
+/// the displays kept theirs, by Mission Control or the Dock, is sent.
 fn spaces_poll(initial: bool) void {
     var snapshot: spaces.Snapshot = .{};
     if (!spaces.read(&snapshot, display_identity_alone)) return;
-    if (!initial and snapshot.same(&spaces_seen)) return;
-    spaces_seen = snapshot;
-    for (snapshot.shown_slice()) |shown| {
-        log("spaces: display {d} shows {d}", .{ shown.display, shown.space });
-    }
-    dispatch(.{ .spaces_shown = spaces_seen.shown_slice() });
-    if (initial) return;
-    for (&apps) |*app| {
-        if (app.pid == 0 or !app.ready) continue;
-        const list = ax.copy(app.element, ax.names.windows) catch continue;
-        defer c.CFRelease(list);
-        windows_scan(app, list);
+    const shown_changed = initial or !snapshot.same(&spaces_seen);
+    if (shown_changed) {
+        spaces_seen = snapshot;
+        for (snapshot.shown_slice()) |shown| {
+            log("spaces: display {d} shows {d}", .{ shown.display, shown.space });
+        }
+        dispatch(.{ .spaces_shown = spaces_seen.shown_slice() });
+        if (initial) return;
+        for (&apps) |*app| {
+            if (app.pid == 0 or !app.ready) continue;
+            const list = ax.copy(app.element, ax.names.windows) catch continue;
+            defer c.CFRelease(list);
+            windows_scan(app, list);
+        }
     }
     var ids: [engine_module.windows_max]u32 = undefined;
     var count: usize = 0;
@@ -1227,8 +1248,10 @@ fn spaces_poll(initial: bool) void {
     }
     var found: [engine_module.windows_max]u64 = undefined;
     spaces.windows_spaces(&spaces_seen, ids[0..count], found[0..count]);
-    for (ids[0..count], found[0..count]) |id, space| {
+    var moved: [engine_module.windows_max]bool = @splat(false);
+    for (ids[0..count], found[0..count], moved[0..count]) |id, space, *went| {
         const window = window_find(id) orelse continue;
+        went.* = space != 0 and space != spaces.fullscreen_space and space != window.space;
         const alone = space == spaces.fullscreen_space;
         if (alone != window.space_fullscreen and (alone or space != 0)) {
             window.space_fullscreen = alone;
@@ -1245,14 +1268,26 @@ fn spaces_poll(initial: bool) void {
         if (same_space(window.space, leader.space)) continue;
         dispatch(.{ .window_tab_changed = .{ .id = id, .tab_of = 0 } });
     }
-    for (ids[0..count], found[0..count]) |id, space| {
+    for (ids[0..count], found[0..count], moved[0..count]) |id, space, went| {
         if (space == 0 or space == spaces.fullscreen_space) continue;
+        if (!shown_changed and !went) continue;
         dispatch(.{ .window_space = .{ .id = id, .space = space } });
     }
 }
 
 /// The desktop that a workspace target names, as Mission Control numbers them: a number
 /// as it is, next and prev from the desktop that the display in use shows.
+/// Whether some display shows desktop N now, read afresh: a carry lets go only once
+/// the desktop it goes to has slid into view.
+fn desktop_shows(number: u32) bool {
+    var snapshot: spaces.Snapshot = .{};
+    if (!spaces.read(&snapshot, display_identity_alone)) return true;
+    for (snapshot.shown_slice()) |shown| {
+        if (snapshot.desktop_number(shown.space) == number) return true;
+    }
+    return false;
+}
+
 fn desktop_target(target: command.Target) ?u32 {
     switch (target) {
         .index => |number| return if (number <= spaces_seen.desktops_count) number else null,
@@ -1264,10 +1299,12 @@ fn desktop_target(target: command.Target) ?u32 {
                 if (shown.display == display) current = spaces_seen.desktop_number(shown.space);
             }
             if (current == 0) return null;
-            if (target == .next) {
-                return if (current < spaces_seen.desktops_count) current + 1 else null;
-            }
-            return if (current > 1) current - 1 else null;
+            // Mission Control numbers the desktops display after display: the next one
+            // may be the first of another display. Stay on the display in use.
+            const other = if (target == .next) current + 1 else current - 1;
+            if (other < 1 or other > spaces_seen.desktops_count) return null;
+            if (spaces_seen.desktops_display[other - 1] != display) return null;
+            return other;
         },
         .recent, .new, .label => return null,
     }
@@ -1442,7 +1479,7 @@ fn timer_fired(fired: Ref, info: ?*anyopaque) callconv(.c) void {
         spaces_poll_at_ms = now + spaces_poll_ms;
         spaces_poll(false);
     }
-    if (carry.at_ms != 0) spaces.carry_step(&carry, now);
+    if (carry.at_ms != 0) spaces.carry_step(&carry, now, desktop_shows);
     if (state_dirty_at_ms != 0 and state_dirty_at_ms <= now) {
         apps_reap();
         state_write();
